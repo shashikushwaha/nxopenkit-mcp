@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "nxopenkit": {
+      "type": "stdio",
+      "command": "conda.exe",
+      "args": ["run", "--no-capture-output", "-n", "nxopenkit-mcp-env", "python", "-m", "nxopenkit_mcp"]
+    }
+  }
+}

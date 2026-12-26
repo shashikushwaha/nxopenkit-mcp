@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nxopenkit-mcp"
+version = "0.1.0"
+description = "MCP server for Siemens NX powered by NXOpenKit"
+authors = [{name = "Shashi Kant Singh"}]
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["mcp>=2.0,<3", "nxopenkit>=1.1,<2"]
+keywords = ["siemens-nx", "nxopen", "nxopenkit", "mcp", "cad", "automation"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "build>=1.2", "twine>=5"]
+
+[project.urls]
+Homepage = "https://github.com/shashikushwaha/nxopenkit-mcp"
+Repository = "https://github.com/shashikushwaha/nxopenkit-mcp"
+Issues = "https://github.com/shashikushwaha/nxopenkit-mcp/issues"
+NXOpenKit = "https://shashikushwaha.github.io/nxopenkit-docs-site/README.html"
+
+[project.scripts]
+nxopenkit-mcp = "nxopenkit_mcp.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+nxopenkit_mcp = ["resources/*.py", "resources/*.bat"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
