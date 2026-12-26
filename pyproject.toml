@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nxopenkit-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "MCP server for Siemens NX powered by NXOpenKit"
 authors = [{name = "Shashi Kant Singh"}]
 readme = "README.md"

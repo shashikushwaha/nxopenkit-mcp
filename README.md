@@ -443,5 +443,5 @@ avoid sharing the token or configuration containing sensitive paths.
 
 ## User guide
 
-See [NXOpenKit MCP User Guide](docs/USER_GUIDE.md) for installation, bridge
+See [NXOpenKit MCP User Guide](https://github.com/shashikushwaha/nxopenkit-mcp/blob/main/docs/USER_GUIDE.md) for installation, bridge
 setup, example prompts, assembly workflows and troubleshooting.
