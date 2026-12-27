@@ -227,11 +227,15 @@ def save_work_part(part_class, parameters, config, close=False):
 
 
 def check_policy(command, parameters, config):
-    if config.get("read_only", False) and command not in READ_COMMANDS and command not in ("stop_bridge", "bridge_info"):
+    model_read = command == "model_operation" and parameters.get("operation") in (
+        "validate", "export", "history", "inventory", "validate_names", "prepare_update")
+    if config.get("read_only", False) and not model_read and command not in READ_COMMANDS and command not in ("stop_bridge", "bridge_info"):
         raise PermissionError("Bridge is configured read-only")
     roots = config.get("file_roots", [])
     def check(path, overwrite=False):
         return approved_path(path, roots, overwrite)
+    if command == "model_operation" and parameters.get("operation") == "capture":
+        check(parameters.get("arguments", {}).get("file"), False)
     if command == "open_part":
         check(parameters["file_path"], True)
     elif command == "save_part" and parameters.get("file_path") is not None:
@@ -264,22 +268,53 @@ def run_transaction(parameters, dispatch):
     import NXOpen
     commands = parameters.get("commands")
     checks = parameters.get("checks", [])
-    allowed = {"create_point", "create_block", "create_extrude", "create_feature"}
+    allowed = {"create_point", "create_block", "create_extrude", "create_feature", "model_operation"}
     if not isinstance(commands, list) or not commands or not isinstance(checks, list):
         raise ValueError("Expected nonempty commands and a checks list")
     for entry in commands:
         if not isinstance(entry, dict) or entry.get("command") not in allowed:
             raise ValueError("Transactions accept model creation commands only")
+        if entry.get("command") == "model_operation" and entry.get("parameters", {}).get("operation") not in (
+                "create", "commands", "name_all", "rename_bulk", "constrain"):
+            raise ValueError("Only model mutations without file operations are allowed in transactions.")
         args = entry.get("parameters", {})
         if not isinstance(args, dict) or str(args.get("feature_type", "")).lower().replace("-", "").replace("_", "").replace(" ", "") == "stepexport":
             raise ValueError("File operations cannot run in a model transaction")
+    ids = [entry["id"] for entry in commands if "id" in entry]
+    if any(not isinstance(key, str) or not key for key in ids) or len(ids) != len(set(ids)):
+        raise ValueError("Transaction IDs must be unique nonempty strings.")
     session = NXOpen.Session.GetSession()
     visibility = NXOpen.Session.MarkVisibility.Invisible
     mark = session.SetUndoMark(visibility, "NXOpenKit transaction")
-    results = []
+    results, named = [], {}
+
+    def resolve(value):
+        if isinstance(value, dict) and "$result" in value:
+            key = value["$result"]
+            if key not in named:
+                raise ValueError("Unknown or forward transaction result: " + str(key))
+            result = named[key]
+            for part in value.get("path", []):
+                result = result[part]
+            if isinstance(result, dict) and "object_id" in result:
+                return {"$ref": result["object_id"]}
+            return result
+        if isinstance(value, dict):
+            return {key: resolve(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [resolve(item) for item in value]
+        return value
+
     try:
         for entry in commands:
-            results.append(dispatch(entry))
+            params = resolve(entry.get("parameters", {}))
+            for key in ("arguments_json", "keyword_arguments_json", "options_json"):
+                if isinstance(params.get(key), str):
+                    params[key] = json.dumps(resolve(json.loads(params[key])))
+            result = dispatch(dict(entry, parameters=params))
+            results.append(result)
+            if "id" in entry:
+                named[entry["id"]] = result
         for check in checks:
             # Compare a value in a command result using a list of keys or indices.
             value = results
@@ -316,3 +351,13 @@ def run_open_create_save(parameters, dispatch):
         raise
     session.DeleteUndoMark(mark, None)
     return {"opened": opened, "point": point, "saved": saved}
+
+
+def describe_created_feature(package, feature, marshal):
+    """Return a consistent response with session handles and persistent IDs."""
+    feature.naming(feature.name or None)
+    result = package.ModelDefinition.describe_feature(feature)
+    result["feature"]["object_id"] = marshal(feature)["object_id"]
+    for record, body in zip(result["bodies"], feature.get_bodies()):
+        record["object_id"] = marshal(body)["object_id"]
+    return result

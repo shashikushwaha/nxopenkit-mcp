@@ -40,7 +40,7 @@ def _enum(path, member):
         raise ValueError("Unknown NX enum member {}.{}".format(path, member))
 
 
-def create_extrude(package, parameters, objects):
+def create_extrude(package, parameters, objects, return_feature=False):
     part = package.Part
     if part.work_part() is None:
         raise RuntimeError("No work part is open")
@@ -129,7 +129,7 @@ def create_extrude(package, parameters, objects):
         else:
             builder.draft(draft_enum, parameters.get("draft_angle", 0))
     feature = builder.commit_feature()
-    return "Created extrude feature: {}".format(getattr(feature, "name", "Extrude"))
+    return feature if return_feature else "Created extrude feature: {}".format(getattr(feature, "name", "Extrude"))
 
 
 
@@ -1045,11 +1045,15 @@ def save_work_part(part_class, parameters, config, close=False):
 
 
 def check_policy(command, parameters, config):
-    if config.get("read_only", False) and command not in READ_COMMANDS and command not in ("stop_bridge", "bridge_info"):
+    model_read = command == "model_operation" and parameters.get("operation") in (
+        "validate", "export", "history", "inventory", "validate_names", "prepare_update")
+    if config.get("read_only", False) and not model_read and command not in READ_COMMANDS and command not in ("stop_bridge", "bridge_info"):
         raise PermissionError("Bridge is configured read-only")
     roots = config.get("file_roots", [])
     def check(path, overwrite=False):
         return approved_path(path, roots, overwrite)
+    if command == "model_operation" and parameters.get("operation") == "capture":
+        check(parameters.get("arguments", {}).get("file"), False)
     if command == "open_part":
         check(parameters["file_path"], True)
     elif command == "save_part" and parameters.get("file_path") is not None:
@@ -1082,22 +1086,53 @@ def run_transaction(parameters, dispatch):
     import NXOpen
     commands = parameters.get("commands")
     checks = parameters.get("checks", [])
-    allowed = {"create_point", "create_block", "create_extrude", "create_feature"}
+    allowed = {"create_point", "create_block", "create_extrude", "create_feature", "model_operation"}
     if not isinstance(commands, list) or not commands or not isinstance(checks, list):
         raise ValueError("Expected nonempty commands and a checks list")
     for entry in commands:
         if not isinstance(entry, dict) or entry.get("command") not in allowed:
             raise ValueError("Transactions accept model creation commands only")
+        if entry.get("command") == "model_operation" and entry.get("parameters", {}).get("operation") not in (
+                "create", "commands", "name_all", "rename_bulk", "constrain"):
+            raise ValueError("Only model mutations without file operations are allowed in transactions.")
         args = entry.get("parameters", {})
         if not isinstance(args, dict) or str(args.get("feature_type", "")).lower().replace("-", "").replace("_", "").replace(" ", "") == "stepexport":
             raise ValueError("File operations cannot run in a model transaction")
+    ids = [entry["id"] for entry in commands if "id" in entry]
+    if any(not isinstance(key, str) or not key for key in ids) or len(ids) != len(set(ids)):
+        raise ValueError("Transaction IDs must be unique nonempty strings.")
     session = NXOpen.Session.GetSession()
     visibility = NXOpen.Session.MarkVisibility.Invisible
     mark = session.SetUndoMark(visibility, "NXOpenKit transaction")
-    results = []
+    results, named = [], {}
+
+    def resolve(value):
+        if isinstance(value, dict) and "$result" in value:
+            key = value["$result"]
+            if key not in named:
+                raise ValueError("Unknown or forward transaction result: " + str(key))
+            result = named[key]
+            for part in value.get("path", []):
+                result = result[part]
+            if isinstance(result, dict) and "object_id" in result:
+                return {"$ref": result["object_id"]}
+            return result
+        if isinstance(value, dict):
+            return {key: resolve(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [resolve(item) for item in value]
+        return value
+
     try:
         for entry in commands:
-            results.append(dispatch(entry))
+            params = resolve(entry.get("parameters", {}))
+            for key in ("arguments_json", "keyword_arguments_json", "options_json"):
+                if isinstance(params.get(key), str):
+                    params[key] = json.dumps(resolve(json.loads(params[key])))
+            result = dispatch(dict(entry, parameters=params))
+            results.append(result)
+            if "id" in entry:
+                named[entry["id"]] = result
         for check in checks:
             # Compare a value in a command result using a list of keys or indices.
             value = results
@@ -1134,6 +1169,16 @@ def run_open_create_save(parameters, dispatch):
         raise
     session.DeleteUndoMark(mark, None)
     return {"opened": opened, "point": point, "saved": saved}
+
+
+def describe_created_feature(package, feature, marshal):
+    """Return a consistent response with session handles and persistent IDs."""
+    feature.naming(feature.name or None)
+    result = package.ModelDefinition.describe_feature(feature)
+    result["feature"]["object_id"] = marshal(feature)["object_id"]
+    for record, body in zip(result["bodies"], feature.get_bodies()):
+        record["object_id"] = marshal(body)["object_id"]
+    return result
 
 # END GENERATED PROTOCOL
 
@@ -1264,6 +1309,55 @@ def _resolve_argument(value, state):
     return value
 
 
+def _model_operation(package, parameters, state):
+    operation = parameters.get("operation")
+    args = parameters.get("arguments", {})
+    if not isinstance(args, dict):
+        raise ValueError("Model operation arguments must be an object.")
+    model = package.ModelDefinition
+    if operation == "validate":
+        return model.validate(args["definition"])
+    if operation == "create":
+        return model.create(args["definition"], record=args.get("record", True))
+    if operation == "commands":
+        return model.create_commands(args["commands"], parameters=args.get("parameters"),
+            units=args.get("units", "mm"), rollback_on_error=args.get("rollback_on_error", True),
+            record=args.get("record", True))
+    if operation == "export":
+        return model.export()
+    if operation == "history":
+        return model.history()
+    if operation == "update":
+        return model.update_parameters(args["changes"])
+    if operation == "prepare_update":
+        definition = args.get("definition") or model.export()
+        return {"applied": False, "definition": model.with_parameters(definition, args["changes"])}
+    part = package.Part.work_part()
+    if operation == "inventory":
+        return part.entity_inventory()
+    if operation == "validate_names":
+        return part.validate_entity_names()
+    if operation == "name_all":
+        return part.name_all_entities(**args)
+    if operation == "rename_bulk":
+        return part.rename_entities_bulk(args["changes"])
+    if operation == "resolve":
+        return _marshal_result(part.find_entity(**args), state)
+    if operation == "fit":
+        part.fit_view()
+        return {"fitted": True}
+    if operation == "capture":
+        return {"path": part.capture_image(**args)}
+    if operation == "constrain":
+        values = [_resolve_argument({"$ref": args[key]}, state)
+                  for key in ("component", "other", "geometry", "other_geometry")]
+        constraint = values[0].constrain_to(values[1], values[2], values[3],
+            **{key: value for key, value in args.items()
+               if key not in ("component", "other", "geometry", "other_geometry")})
+        return _marshal_result(constraint, state)
+    raise ValueError("Unknown model operation: " + str(operation))
+
+
 def _dispatch(request, state):
     command = request.get("command")
     parameters = request.get("parameters", {})
@@ -1292,6 +1386,10 @@ def _dispatch(request, state):
     package, (BlockFeature, Part, Point, PointFeature) = _load_nxopenkit()
     command = request.get("command")
     parameters = request.get("parameters", {})
+    if command in ("create_point", "create_block", "create_extrude", "create_feature") and not hasattr(package, "ModelDefinition"):
+        raise RuntimeError("Install the updated NXOpenKit package before creating features.")
+    if command == "model_operation":
+        return _model_operation(package, parameters, state)
 
     if command in ("feature_catalog", "create_feature", "inspect_feature", "update_feature",
                    "sketch_catalog", "sketch_operation"):
@@ -1309,7 +1407,16 @@ def _dispatch(request, state):
             sketches = SketchService(package, lambda value: _resolve_argument(value, state),
                                      lambda value: _marshal_result(value, state))
             return sketches.catalog() if command == "sketch_catalog" else sketches.call(**parameters)
-        return service.create(**parameters)
+        result = service.create(**parameters)
+        if isinstance(result, dict) and "object_id" in result:
+            obj = state["objects"].get(result["object_id"])
+            if isinstance(obj, package.Feature):
+                details = describe_created_feature(package, obj, lambda item: _marshal_result(item, state))
+                details["feature"]["object_id"] = result["object_id"]
+                for body, wrapper in zip(details["bodies"], obj.get_bodies()):
+                    body["object_id"] = _marshal_result(wrapper, state)["object_id"]
+                return dict(result, **details)
+        return result
 
     if command == "get_nx_selection":
         return _marshal_result(package.Selection.get_selected(), state)
@@ -1420,8 +1527,8 @@ def _dispatch(request, state):
         x = float(parameters["x"])
         y = float(parameters["y"])
         z = float(parameters["z"])
-        PointFeature.create_from_coordinates(x, y, z).commit_feature()
-        return "Created point at ({}, {}, {})".format(x, y, z)
+        feature = PointFeature.create_from_coordinates(x, y, z).commit_feature()
+        return describe_created_feature(package, feature, lambda obj: _marshal_result(obj, state))
 
     if command == "create_block":
         if Part.work_part() is None:
@@ -1441,11 +1548,11 @@ def _dispatch(request, state):
             yc_length=yc_length,
             zc_length=zc_length,
         ).commit_feature()
-        name = getattr(feature, "name", "Block")
-        return "Created block feature: {}".format(name)
+        return describe_created_feature(package, feature, lambda obj: _marshal_result(obj, state))
 
     if command == "create_extrude":
-        return create_extrude(package, parameters, state["objects"])
+        feature = create_extrude(package, parameters, state["objects"], return_feature=True)
+        return describe_created_feature(package, feature, lambda obj: _marshal_result(obj, state))
 
     if command in ("save_part", "save_and_close"):
         result = save_work_part(Part, parameters, CONFIG, close=command == "save_and_close")
@@ -1524,7 +1631,7 @@ def _install_timer(state):
             parameters = request.get("parameters", {})
             check_policy(command, parameters, CONFIG)
             if command == "bridge_info":
-                return {"bridge_revision": "assembly-save-4", "mode": "interactive_python",
+                return {"bridge_revision": "model-replay-1", "mode": "interactive_python",
                         "configured_package_directory": DEFAULT_SITE_PACKAGES,
                         "nxopenkit": package_info(_load_nxopenkit()[0]),
                         "file_roots": CONFIG.get("file_roots", []),

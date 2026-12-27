@@ -10,7 +10,7 @@ import threading
 
 from nxopenkit import BlockFeature, Part, Point, PointFeature
 from extrude_support import create_extrude
-from bridge_protocol import OperationRegistry, bridge_token, handle_connection, check_policy, run_transaction, run_open_create_save, package_info, save_work_part
+from bridge_protocol import describe_created_feature, OperationRegistry, bridge_token, handle_connection, check_policy, run_transaction, run_open_create_save, package_info, save_work_part
 from entity_service import EntityService, top_face_edges
 from feature_service import FeatureService, SketchService, resolve_kit_token, marshal_kit_value, public_symbols
 
@@ -32,8 +32,7 @@ def create_point(x: float, y: float, z: float) -> str:
 
     if Part.work_part() is None:
         raise RuntimeError("No work part is open")
-    PointFeature.create_from_coordinates(x, y, z).commit_feature()
-    return "Created point at ({}, {}, {})".format(x, y, z)
+    return PointFeature.create_from_coordinates(x, y, z).commit_feature()
 
 
 def create_block(x: float, y: float, z: float,
@@ -49,7 +48,7 @@ def create_block(x: float, y: float, z: float,
         yc_length=yc_length,
         zc_length=zc_length,
     ).commit_feature()
-    return "Created block feature: {}".format(getattr(feature, "name", "Block"))
+    return feature
 
 
 def _resolve(value):
@@ -103,11 +102,68 @@ def _marshal(value):
     }
 
 
+def _model_operation(package, parameters):
+    operation = parameters.get("operation")
+    args = parameters.get("arguments", {})
+    if not isinstance(args, dict):
+        raise ValueError("Model operation arguments must be an object.")
+    model = package.ModelDefinition
+    if operation == "validate":
+        return model.validate(args["definition"])
+    if operation == "create":
+        return model.create(args["definition"], record=args.get("record", True))
+    if operation == "commands":
+        return model.create_commands(args["commands"], parameters=args.get("parameters"),
+            units=args.get("units", "mm"), rollback_on_error=args.get("rollback_on_error", True),
+            record=args.get("record", True))
+    if operation == "export":
+        return model.export()
+    if operation == "history":
+        return model.history()
+    if operation == "update":
+        return model.update_parameters(args["changes"])
+    if operation == "prepare_update":
+        definition = args.get("definition") or model.export()
+        return {"applied": False, "definition": model.with_parameters(definition, args["changes"])}
+    part = package.Part.work_part()
+    if operation == "inventory":
+        return part.entity_inventory()
+    if operation == "validate_names":
+        return part.validate_entity_names()
+    if operation == "name_all":
+        return part.name_all_entities(**args)
+    if operation == "rename_bulk":
+        return part.rename_entities_bulk(args["changes"])
+    if operation == "resolve":
+        return _marshal(part.find_entity(**args))
+    if operation == "fit":
+        part.fit_view()
+        return {"fitted": True}
+    if operation == "capture":
+        return {"path": part.capture_image(**args)}
+    if operation == "constrain":
+        values = [_resolve({"$ref": args[key]})
+                  for key in ("component", "other", "geometry", "other_geometry")]
+        constraint = values[0].constrain_to(values[1], values[2], values[3],
+            **{key: value for key, value in args.items()
+               if key not in ("component", "other", "geometry", "other_geometry")})
+        return _marshal(constraint)
+    raise ValueError("Unknown model operation: " + str(operation))
+
+
+
 def dispatch(request: dict, config=None) -> dict:
     global _STOP_REQUESTED
     """Run one request inside the live NX process."""
     command = request.get("command")
     parameters = request.get("parameters", {})
+    if command in ("create_point", "create_block", "create_extrude", "create_feature"):
+        import nxopenkit
+        if not hasattr(nxopenkit, "ModelDefinition"):
+            raise RuntimeError("Install the updated NXOpenKit package before creating features.")
+    if command == "model_operation":
+        import nxopenkit
+        return {"success": True, "result": _model_operation(nxopenkit, parameters)}
     if command == "inspect_top_face_edges":
         import nxopenkit
         faces, edges, height = top_face_edges(nxopenkit, parameters["body_id"], _OBJECTS,
@@ -129,6 +185,14 @@ def dispatch(request: dict, config=None) -> dict:
             result = service.update_feature(**parameters)
         else:
             result = service.catalog(**parameters) if command == "feature_catalog" else service.create(**parameters)
+            if command == "create_feature" and isinstance(result, dict) and "object_id" in result:
+                obj = _OBJECTS.get(result["object_id"])
+                if isinstance(obj, nxopenkit.Feature):
+                    details = describe_created_feature(nxopenkit, obj, _marshal)
+                    details["feature"]["object_id"] = result["object_id"]
+                    for body, wrapper in zip(details["bodies"], obj.get_bodies()):
+                        body["object_id"] = _marshal(wrapper)["object_id"]
+                    result = dict(result, **details)
         return {"success": True, "result": result}
     if command == "get_nx_selection":
         import nxopenkit
@@ -180,7 +244,8 @@ def dispatch(request: dict, config=None) -> dict:
         return {"success": True, "result": nxopenkit.__version__}
     if command == "create_extrude":
         import nxopenkit
-        return {"success": True, "result": create_extrude(nxopenkit, parameters, _OBJECTS)}
+        feature = create_extrude(nxopenkit, parameters, _OBJECTS, return_feature=True)
+        return {"success": True, "result": describe_created_feature(nxopenkit, feature, _marshal)}
     if command == "stop_bridge":
         _STOP_REQUESTED = True
         return {"success": True, "result": "NXOpenKit batch bridge stopped"}
@@ -234,7 +299,11 @@ def dispatch(request: dict, config=None) -> dict:
     }
     if command not in commands:
         raise ValueError("Unknown command: {}".format(command))
-    return {"success": True, "result": commands[command]()}
+    result = commands[command]()
+    if command in ("create_point", "create_block"):
+        import nxopenkit
+        result = describe_created_feature(nxopenkit, result, _marshal)
+    return {"success": True, "result": result}
 
 
 def serve() -> None:
@@ -276,7 +345,7 @@ def serve() -> None:
                 check_policy(command, parameters, config)
                 if command == "bridge_info":
                     import nxopenkit
-                    return {"bridge_revision": "assembly-save-4", "mode": "batch",
+                    return {"bridge_revision": "model-replay-1", "mode": "batch",
                             "nxopenkit": package_info(nxopenkit),
                             "file_roots": config.get("file_roots", []),
                             "read_only": config.get("read_only", False),

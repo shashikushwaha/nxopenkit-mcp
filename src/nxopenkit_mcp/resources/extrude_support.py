@@ -14,7 +14,7 @@ def _enum(path, member):
         raise ValueError("Unknown NX enum member {}.{}".format(path, member))
 
 
-def create_extrude(package, parameters, objects):
+def create_extrude(package, parameters, objects, return_feature=False):
     part = package.Part
     if part.work_part() is None:
         raise RuntimeError("No work part is open")
@@ -103,4 +103,4 @@ def create_extrude(package, parameters, objects):
         else:
             builder.draft(draft_enum, parameters.get("draft_angle", 0))
     feature = builder.commit_feature()
-    return "Created extrude feature: {}".format(getattr(feature, "name", "Extrude"))
+    return feature if return_feature else "Created extrude feature: {}".format(getattr(feature, "name", "Extrude"))

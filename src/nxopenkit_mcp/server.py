@@ -617,3 +617,135 @@ def main() -> None:
     import logging
     logging.getLogger(__name__).info("Starting NXOpenKit MCP server")
     mcp.run()
+
+
+def _model_call(operation: str, arguments: dict) -> str:
+    return _text_result(bridge.send("model_operation", operation=operation, arguments=arguments))
+
+
+@mcp.tool()
+def validate_model_json(definition_json: str) -> str:
+    """Validate a model definition without changing NX."""
+    return _model_call("validate", {"definition": json.loads(definition_json)})
+
+
+@mcp.tool()
+def create_model_from_json(definition_json: str, record: bool = True) -> str:
+    """Create an ordered model in the active part with rollback on failure."""
+    return _model_call("create", {"definition": json.loads(definition_json), "record": record})
+
+
+@mcp.tool()
+def execute_model_commands(commands_json: str, parameters_json: str = "{}",
+                           units: str = "mm", record: bool = True) -> str:
+    """Execute ordered sketch, geometry and feature commands atomically."""
+    return _model_call("commands", {"commands": json.loads(commands_json),
+        "parameters": json.loads(parameters_json), "units": units, "record": record})
+
+
+@mcp.tool()
+def export_model_to_json() -> str:
+    """Export the last recorded replayable model definition."""
+    return _model_call("export", {})
+
+
+@mcp.tool()
+def export_model_history() -> str:
+    """Inspect native feature history, expressions and body identities."""
+    return _model_call("history", {})
+
+
+@mcp.tool()
+def prepare_model_update(changes_json: str, definition_json: str = "") -> str:
+    """Prepare a validated parameter update for replay; does not edit NX."""
+    args = {"changes": json.loads(changes_json)}
+    if definition_json:
+        args["definition"] = json.loads(definition_json)
+    return _model_call("prepare_update", args)
+
+
+@mcp.tool()
+def export_entity_inventory() -> str:
+    """List work-part entities and persistent IDs."""
+    return _model_call("inventory", {})
+
+
+@mcp.tool()
+def name_all_entities(prefix: str, preserve_existing: bool = True, ensure_unique: bool = True) -> str:
+    """Name and identify all work-part entities."""
+    return _model_call("name_all", {"prefix": prefix, "preserve_existing": preserve_existing,
+                                    "ensure_unique": ensure_unique})
+
+
+@mcp.tool()
+def rename_entities_bulk(changes_json: str) -> str:
+    """Rename entities by persistent ID with collision checks."""
+    return _model_call("rename_bulk", {"changes": json.loads(changes_json)})
+
+
+@mcp.tool()
+def validate_entity_names() -> str:
+    """Check for missing or duplicate names and persistent IDs."""
+    return _model_call("validate_names", {})
+
+
+@mcp.tool()
+def resolve_persistent_entity(persistent_id: str) -> str:
+    """Resolve a persistent NXOpenKit ID in the active part."""
+    return _model_call("resolve", {"persistent_id": persistent_id})
+
+
+@mcp.tool()
+def fit_model_view() -> str:
+    """Fit the displayed NX view to the model."""
+    return _model_call("fit", {})
+
+
+@mcp.tool()
+def capture_model_image(file: str, fit: bool = True) -> str:
+    """Capture a new PNG under an approved file root."""
+    return _model_call("capture", {"file": file, "fit": fit})
+
+
+@mcp.tool()
+def constrain_components(component: str, other: str, geometry: str, other_geometry: str,
+                         kind: str = "touch", alignment: str = "infer",
+                         use_axes: bool = False, distance: float = None) -> str:
+    """Constrain component occurrences using previously returned object IDs."""
+    args = {"component": component, "other": other, "geometry": geometry,
+            "other_geometry": other_geometry, "kind": kind, "alignment": alignment,
+            "use_axes": use_axes}
+    if distance is not None:
+        args["distance"] = distance
+    return _model_call("constrain", args)
+
+
+@mcp.tool()
+def update_model_from_json(changes_json: str) -> str:
+    """Update recorded model parameters in the active NX part."""
+    return _model_call("update", {"changes": json.loads(changes_json)})
+
+
+@mcp.tool()
+def restart_nxopenkit_bridge() -> str:
+    """Stop the bridge and restart batch mode, or give NX journal reload instructions."""
+    import time
+    bridge.send("stop_bridge")
+    deadline = time.monotonic() + 10
+    while bridge._is_ready() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if bridge._is_ready():
+        raise RuntimeError("Bridge is still listening. Check its status before retrying.")
+    if bridge.config["mode"] == "batch":
+        if bridge._process is not None:
+            try:
+                bridge._process.wait(timeout=10)
+            except Exception as error:
+                raise RuntimeError("Batch bridge has not exited; check its status before restarting.") from error
+        error = bridge.ensure_running()
+        if error:
+            raise RuntimeError(error)
+        return nx_bridge_diagnostics()
+    return json.dumps({"stopped": True, "mode": bridge.config["mode"],
+        "next_step": "Play the updated interactive NX journal in NX, then check diagnostics.",
+        "journal": str(bridge._journal_path())}, indent=2)
